@@ -31,12 +31,11 @@ jobs:
           persist-credentials: false
           path: assembly
       - name: Check out Nuvio Mobile Plus v1.0.2
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: prneut/NuvioMobilePlus
-          ref: 24d12a087d97fd138db55a5ac63f71e39bfd7add
-          path: source
-          persist-credentials: false
+        working-directory: ${{ github.workspace }}
+        run: |
+          git init -q source
+          git -C source fetch --depth=1 --no-recurse-submodules https://github.com/prneut/NuvioMobilePlus.git 24d12a087d97fd138db55a5ac63f71e39bfd7add
+          git -C source checkout --detach FETCH_HEAD
       - name: Apply reviewed iPad changes
         run: |
           test "$(git rev-parse HEAD)" = 24d12a087d97fd138db55a5ac63f71e39bfd7add
