@@ -1,0 +1,89 @@
+name: Nuvio Plus for iPad
+on:
+  workflow_dispatch:
+  push:
+    branches: [ipad-plus-1.0.2]
+
+permissions:
+  contents: read
+
+jobs:
+  ipad:
+    name: ${{ matrix.task }}
+    runs-on: xcode-27
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [ipa, ipad-tests]
+    env:
+      NUVIO_IOS_DISTRIBUTION: full
+      GRADLE_OPTS: -Dfile.encoding=UTF-8 -Dorg.gradle.caching=false
+      KOTLIN_DAEMON_JVMARGS: -Xmx2048M
+      NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
+      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: assembly
+      - name: Check out Nuvio Mobile Plus v1.0.2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: prneut/NuvioMobilePlus
+          ref: 24d12a087d97fd138db55a5ac63f71e39bfd7add
+          path: source
+          persist-credentials: false
+      - name: Apply reviewed iPad changes
+        run: |
+          test "$(git rev-parse HEAD)" = 24d12a087d97fd138db55a5ac63f71e39bfd7add
+          git apply --check ../assembly/ipad-source.patch
+          git apply ../assembly/ipad-source.patch
+          curl --fail --location --retry 3 --output gradle/wrapper/gradle-wrapper.jar https://raw.githubusercontent.com/gradle/gradle/v9.4.1/gradle/wrapper/gradle-wrapper.jar
+      - name: Verify toolchain and prepare dependencies
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          java_home="$(/usr/libexec/java_home -v 21)"
+          echo "JAVA_HOME=$java_home" >> "$GITHUB_ENV"
+          echo "$java_home/bin" >> "$GITHUB_PATH"
+          echo '55243ef57851f12b070ad14f7f5bb8302daceeebc5bce5ece5fa6edb23e1145c  gradle/wrapper/gradle-wrapper.jar' | shasum -a 256 -c -
+          ./scripts/prepare-ios-dependencies.sh
+      - name: Build and inspect Release IPA for devices
+        if: matrix.task == 'ipa'
+        run: |
+          ./scripts/build-ios-ipa.sh 1.0.2
+          cd build/ios-ipa
+          ipa=nuvio-1.0.2-full-release.ipa
+          unzip -q "$ipa" -d "$RUNNER_TEMP/device"
+          app="$RUNNER_TEMP/device/Payload/Nuvio.app"
+          bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+          test "$bundle_id" = dev.maiki.nuvioplus
+          widget="$app/PlugIns/DownloadsWidgetExtension.appex/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$widget")" = "$bundle_id.DownloadsWidgetExtension"
+          test "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" = 158
+          python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); assert 2 in p["UIDeviceFamily"] and "iPhoneOS" in p["CFBundleSupportedPlatforms"]' "$app/Info.plist"
+          xcrun vtool -show-build "$app/Nuvio" | grep -E 'platform IOS$'
+          shasum -a 256 "$ipa" | tee SHA256SUMS
+      - name: Install, launch and test on iPad simulator
+        if: matrix.task == 'ipad-tests'
+        run: ./scripts/test-ipad-season.sh
+      - name: Upload compiled IPA and SHA-256
+        if: matrix.task == 'ipa'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: NuvioPlus-iPad-1.0.2
+          path: source/build/ios-ipa/
+          if-no-files-found: error
+      - name: Upload simulator results
+        if: always() && matrix.task == 'ipad-tests'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: iPad-test-results
+          path: |
+            source/build/ipad-test-results.xcresult
+            source/composeApp/build/test-results/iosSimulatorArm64Test/
+          if-no-files-found: warn

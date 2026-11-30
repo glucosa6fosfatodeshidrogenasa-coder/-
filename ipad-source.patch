@@ -1,0 +1,819 @@
+diff --git a/composeApp/build.gradle.kts b/composeApp/build.gradle.kts
+index f05011c..ad1045e 100644
+--- a/composeApp/build.gradle.kts
++++ b/composeApp/build.gradle.kts
+@@ -317,7 +317,7 @@ fun runtimeConfigBoolean(key: String, default: Boolean): Boolean =
+ 
+ val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generateRuntimeConfigs") {
+     outputDir.set(generatedRuntimeConfigDir)
+-    localPropertiesFile.set(rootProject.layout.projectDirectory.file("local.properties"))
++    localPropertiesFile.set(rootProject.layout.projectDirectory.file("local.properties").takeIf { it.asFile.isFile })
+     appVersionName.set(releaseAppVersionName)
+     appVersionCode.set(releaseAppVersionCode)
+     supabaseUrl.set(runtimeConfigValue("NUVIO_SUPABASE_URL"))
+@@ -420,8 +420,14 @@ kotlin {
+         }
+ 
+         if (iosTarget.name == "iosSimulatorArm64") {
++            if (providers.gradleProperty("nuvio.ipadTestDevice").isPresent) {
++                iosTarget.compilations.getByName("test").defaultSourceSet.kotlin.srcDir("src/ipadIntegrationTest/kotlin")
++            }
+             val testEntitlements = project.file("src/iosTest/resources/keychain-test.entitlements")
+             iosTarget.binaries.withType<TestExecutable>().configureEach {
++                if (iosDistribution == "full") {
++                    linkerOpts("-lc++", "-framework", "Security", "-framework", "SystemConfiguration", "-framework", "CoreFoundation")
++                }
+                 linkerOpts("-sectcreate", "__TEXT", "__entitlements", testEntitlements.absolutePath)
+                 linkTaskProvider.configure { inputs.file(testEntitlements) }
+             }
+@@ -542,6 +548,7 @@ val bootIosTestSimulator by tasks.registering(Exec::class) {
+ }
+ 
+ tasks.withType<KotlinNativeSimulatorTest>().configureEach {
++    providers.gradleProperty("nuvio.ipadTestDevice").orNull?.let { device.set(it) }
+     standalone.set(false)
+     dependsOn(bootIosTestSimulator)
+ }
+diff --git a/composeApp/src/androidMain/kotlin/com/nuvio/app/features/downloads/AndroidDownloadTransfer.kt b/composeApp/src/androidMain/kotlin/com/nuvio/app/features/downloads/AndroidDownloadTransfer.kt
+index 9c2dd19..da45792 100644
+--- a/composeApp/src/androidMain/kotlin/com/nuvio/app/features/downloads/AndroidDownloadTransfer.kt
++++ b/composeApp/src/androidMain/kotlin/com/nuvio/app/features/downloads/AndroidDownloadTransfer.kt
+@@ -43,7 +43,7 @@ internal suspend fun transferAndroidDownload(
+             while (true) {
+                 ensureActive()
+                 val request = Request.Builder().url(item.sourceUrl).apply {
+-                    item.sourceHeaders.forEach { (key, value) ->
++                    item.transferHeaders().forEach { (key, value) ->
+                         if (!key.equals("Range", true) && !key.equals("If-Range", true) &&
+                             !key.equals("Accept-Encoding", true)) header(key, value)
+                     }
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/addons/AddonRepository.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/addons/AddonRepository.kt
+index cd5a3df..e138b44 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/addons/AddonRepository.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/addons/AddonRepository.kt
+@@ -172,7 +172,6 @@ object AddonRepository {
+         if (isUsingPrimaryAddonsFromSecondaryProfile()) {
+             return AddAddonResult.Error(getString(Res.string.profile_primary_addons_required))
+         }
+-        log.i { "addAddon() — rawUrl=$rawUrl" }
+         val manifestUrl = try {
+             normalizeManifestUrl(rawUrl)
+         } catch (error: IllegalArgumentException) {
+@@ -212,7 +211,6 @@ object AddonRepository {
+ 
+     fun removeAddon(manifestUrl: String) {
+         if (isUsingPrimaryAddonsFromSecondaryProfile()) return
+-        log.i { "removeAddon() — $manifestUrl" }
+         var changed = false
+         _uiState.update { current ->
+             val updatedAddons = current.addons.filterNot { it.manifestUrl == manifestUrl }
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsModels.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsModels.kt
+index b9bbe6c..34563b6 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsModels.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsModels.kt
+@@ -52,6 +52,7 @@ data class DownloadItem(
+     val downloadSpeedBytesPerSec: Long? = null,
+     val createdAtEpochMs: Long,
+     val updatedAtEpochMs: Long,
++    val serverDownloadRef: String? = null,
+ ) {
+     val isEpisode: Boolean
+         get() = seasonNumber != null && episodeNumber != null
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.kt
+index c423daa..6233c79 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.kt
+@@ -1,10 +1,24 @@
+ package com.nuvio.app.features.downloads
+ 
++import com.nuvio.app.features.servers.ServerItemRef
++import com.nuvio.app.features.servers.ServerRepository
++import com.nuvio.app.features.servers.jellyfin.JellyfinProvider
++
++internal fun DownloadItem.transferHeaders(): Map<String, String> {
++    val ref = ServerItemRef.parse(serverDownloadRef) ?: return sourceHeaders
++    val connection = ServerRepository.connection(ref.connectionId) ?: error("Server connection unavailable")
++    val provider = ServerRepository.provider(connection) as? JellyfinProvider ?: return sourceHeaders
++    // Only attach a server credential to its own item-download endpoint.
++    if (sourceUrl != provider.downloadUrl(connection, ref.itemId)) return sourceHeaders
++    val session = ServerRepository.session(ref.connectionId) ?: error("Server sign-in required")
++    return provider.downloadHeaders(session)
++}
++
+ internal data class DownloadPlatformRequest(
+     val item: DownloadItem,
+ ) {
+     val sourceUrl: String get() = item.sourceUrl
+-    val sourceHeaders: Map<String, String> get() = item.sourceHeaders
++    val sourceHeaders: Map<String, String> get() = item.transferHeaders()
+     val destinationFileName: String get() = item.fileName
+ }
+ 
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsRepository.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsRepository.kt
+index bed9507..e739982 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsRepository.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/DownloadsRepository.kt
+@@ -184,6 +184,7 @@ object DownloadsRepository {
+             providerName = stream.addonName,
+             providerAddonId = stream.addonId,
+             sourceUrl = sourceUrl,
++            serverDownloadRef = stream.serverTarget?.item?.encode(),
+             sourceHeaders = sanitizeRequestHeaders(stream.behaviorHints.proxyHeaders?.request),
+             sourceResponseHeaders = sanitizeResponseHeaders(stream.behaviorHints.proxyHeaders?.response),
+             subtitleRequests = addonSubtitleRequests(
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/SeriesBatchDownloadManager.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/SeriesBatchDownloadManager.kt
+index 8dda6f0..feeb824 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/SeriesBatchDownloadManager.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/downloads/SeriesBatchDownloadManager.kt
+@@ -16,9 +16,12 @@ import com.nuvio.app.features.details.MetaVideo
+ import com.nuvio.app.features.player.PlayerSettingsRepository
+ import com.nuvio.app.features.plugins.PluginRepository
+ import com.nuvio.app.features.plugins.pluginContentId
++import com.nuvio.app.features.servers.ServerRepository
++import com.nuvio.app.features.servers.jellyfin.JellyfinProvider
+ import com.nuvio.app.features.servers.ServerStreams
+ import com.nuvio.app.features.streams.AddonStreamGroup
+ import com.nuvio.app.features.streams.InstalledStreamAddonTarget
++import com.nuvio.app.features.streams.StreamAutoPlayMode
+ import com.nuvio.app.features.streams.StreamAutoPlaySelector
+ import com.nuvio.app.features.streams.StreamAutoPlaySource
+ import com.nuvio.app.features.streams.StreamBadgePresentation
+@@ -149,7 +152,6 @@ object SeriesBatchDownloadManager {
+             mutex.withLock {
+                 val now = DownloadsClock.nowEpochMs()
+                 val currentItems = _batchState.value.items.toMutableList()
+-                val newItems = mutableListOf<BatchEpisodeItem>()
+ 
+                 episodes.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 })).forEach { ep ->
+                     val season = ep.season ?: 1
+@@ -204,11 +206,10 @@ object SeriesBatchDownloadManager {
+                             status = BatchEpisodeStatus.Queued,
+                             enqueuedAtEpochMs = now,
+                         )
+-                        newItems.add(item)
++                        currentItems.add(item)
+                     }
+                 }
+ 
+-                currentItems.addAll(newItems)
+                 _batchState.update { it.copy(items = currentItems) }
+             }
+ 
+@@ -336,8 +337,8 @@ object SeriesBatchDownloadManager {
+         return "${matchIndex + 1} of ${seriesItems.size}"
+     }
+ 
+-    private fun ensureProcessingStarted() {
+-        if (processingJob?.isActive == true) return
++    private suspend fun ensureProcessingStarted() = mutex.withLock {
++        if (processingJob?.isActive == true) return@withLock
+         processingJob = scope.launch {
+             runProcessingLoop()
+         }
+@@ -346,8 +347,10 @@ object SeriesBatchDownloadManager {
+     private suspend fun runProcessingLoop() {
+         while (true) {
+             val nextItem = mutex.withLock {
+-                if (_batchState.value.isPaused) return@withLock null
+-                _batchState.value.items.firstOrNull { it.status == BatchEpisodeStatus.Queued }
++                val current = _batchState.value
++                val next = current.items.firstOrNull { !current.isPaused && it.status == BatchEpisodeStatus.Queued }
++                if (next == null) processingJob = null
++                next
+             } ?: break
+ 
+             val itemKey = nextItem.key
+@@ -539,6 +542,7 @@ object SeriesBatchDownloadManager {
+ 
+         val isNativeServerRequest = ServerStreams.isNativeRequest(item.videoId)
+         val allParsedStreams = mutableListOf<StreamItem>()
++        val installedAddonNames = mutableSetOf<String>()
+ 
+         // 1. Installed Addons
+         if (sourceScope != StreamAutoPlaySource.ENABLED_PLUGINS_ONLY && !isNativeServerRequest) {
+@@ -556,6 +560,7 @@ object SeriesBatchDownloadManager {
+             }
+ 
+             streamAddons.forEach { addon ->
++                installedAddonNames.add(addon.addonName)
+                 runCatching {
+                     val url = buildAddonResourceUrl(
+                         manifestUrl = addon.manifest.transportUrl,
+@@ -654,10 +659,13 @@ object SeriesBatchDownloadManager {
+         // 5. Evaluate AutoPlay / AutoDownload selection
+         val evaluation = StreamAutoPlaySelector.evaluateAutoPlayStream(
+             streams = finalGroup.streams,
+-            mode = playerSettings.streamAutoPlayMode,
++            mode = when (playerSettings.streamAutoPlayMode) {
++                StreamAutoPlayMode.MANUAL -> StreamAutoPlayMode.FIRST_STREAM
++                else -> playerSettings.streamAutoPlayMode
++            },
+             regexPattern = playerSettings.streamAutoPlayRegex,
+             source = sourceScope,
+-            installedAddonNames = allParsedStreams.map { it.addonName }.toSet(),
++            installedAddonNames = installedAddonNames,
+             selectedAddons = selectedAddons,
+             selectedPlugins = selectedPlugins,
+             isDownloadMode = true,
+@@ -668,6 +676,12 @@ object SeriesBatchDownloadManager {
+ 
+         val candidateStream = evaluation.stream ?: return null
+ 
++        candidateStream.serverTarget?.let { target ->
++            val connection = ServerRepository.connection(target.item.connectionId) ?: return null
++            val provider = ServerRepository.provider(connection) as? JellyfinProvider ?: return null
++            return candidateStream.copy(url = provider.downloadUrl(connection, target.item.itemId))
++        }
++
+         // 6. Resolve playable link (debrid resolve if needed)
+         val playableResult = DirectDebridPlaybackResolver.resolveToPlayableStream(
+             stream = candidateStream,
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/jellyfin/JellyfinProvider.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/jellyfin/JellyfinProvider.kt
+index d3731fe..0e370a1 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/jellyfin/JellyfinProvider.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/jellyfin/JellyfinProvider.kt
+@@ -1,7 +1,10 @@
+ package com.nuvio.app.features.servers.jellyfin
+ 
+ import com.nuvio.app.core.network.createApiHttpClient
++import com.nuvio.app.features.servers.ServerConnection
++import com.nuvio.app.features.servers.ServerSession
+ import com.nuvio.app.features.servers.ServerTitleQuery
++import com.nuvio.app.features.servers.mediabrowser.buildUrl
+ import com.nuvio.app.features.servers.mediabrowser.Endpoint
+ import com.nuvio.app.features.servers.mediabrowser.MediaBrowserProvider
+ import com.nuvio.app.features.servers.mediabrowser.pathSegment
+@@ -14,6 +17,12 @@ internal class JellyfinProvider(
+     override val displayName: String = "Jellyfin"
+     override val minimumVersion: String = "10.9"
+ 
++    internal fun downloadUrl(connection: ServerConnection, itemId: String): String =
++        buildUrl(connection.address, "/Items/${pathSegment(itemId)}/Download")
++
++    internal fun downloadHeaders(session: ServerSession): Map<String, String> =
++        mapOf("Authorization" to client.authorizationValue(session.token))
++
+     override fun viewsEndpoint(userId: String) = Endpoint("/UserViews", mapOf("userId" to userId))
+ 
+     override fun itemsEndpoint(userId: String) = Endpoint("/Items", mapOf("userId" to userId))
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserProvider.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserProvider.kt
+index 0765cbd..3e0a622 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserProvider.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserProvider.kt
+@@ -48,7 +48,7 @@ internal abstract class MediaBrowserProvider(
+ ) : ServerProvider {
+     override val capabilities: Set<ServerCapability> = ServerCapability.entries.toSet()
+ 
+-    private val client = MediaBrowserClient(authorizationHeader, http)
++    protected val client = MediaBrowserClient(authorizationHeader, http)
+     private val lock = SynchronizedObject()
+     private val aioStreamsServers = mutableMapOf<String, Boolean>()
+     private val libraryGenres = mutableMapOf<String, String>()
+diff --git a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserRequestTest.kt b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserRequestTest.kt
+index d49cfba..d567daf 100644
+--- a/composeApp/src/commonTest/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserRequestTest.kt
++++ b/composeApp/src/commonTest/kotlin/com/nuvio/app/features/servers/mediabrowser/MediaBrowserRequestTest.kt
+@@ -27,6 +27,15 @@ import kotlin.test.assertTrue
+ import kotlinx.coroutines.test.runTest
+ 
+ class MediaBrowserRequestTest {
++    @Test
++    fun jellyfinDownloadsPreserveTheServerBasePathAndSeparateCredentials() {
++        val provider = JellyfinProvider(TestHttp().client)
++        val session = session("jellyfin", "https://media.example.com/jellyfin")
++        assertEquals("https://media.example.com/jellyfin/Items/episode/Download",
++            provider.downloadUrl(session.connection, "episode"))
++        assertTrue(provider.downloadHeaders(session).getValue("Authorization").contains("Token=\"secret\""))
++    }
++
+     @Test
+     fun embyLooksUpATitleByItsProviderIdsInOneRequest() = runTest {
+         val http = TestHttp {
+diff --git a/composeApp/src/iosMain/kotlin/com/nuvio/app/features/downloads/DownloadResponse.ios.kt b/composeApp/src/iosMain/kotlin/com/nuvio/app/features/downloads/DownloadResponse.ios.kt
+new file mode 100644
+index 0000000..e439a43
+--- /dev/null
++++ b/composeApp/src/iosMain/kotlin/com/nuvio/app/features/downloads/DownloadResponse.ios.kt
+@@ -0,0 +1,40 @@
++package com.nuvio.app.features.downloads
++
++internal fun isCompleteDownload(bytesOnDisk: Long, expectedBytes: Long?): Boolean =
++    bytesOnDisk > 0 && (expectedBytes == null || bytesOnDisk == expectedBytes)
++
++private val contentRangePattern = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
++
++// A successful open-ended range must cover the remainder of this representation.
++internal fun matchesDownloadRange(header: String?, offset: Long): Boolean {
++    val fields = contentRangePattern.matchEntire(header?.trim().orEmpty())?.groupValues ?: return false
++    val start = fields[1].toLongOrNull() ?: return false
++    val end = fields[2].toLongOrNull() ?: return false
++    val total = fields[3].toLongOrNull() ?: return false
++    return start == offset && end >= start && total > 0 && end == total - 1
++}
++
++internal fun resolveTotalBytes(
++    startingBytes: Long,
++    isPartialResume: Boolean,
++    contentRangeHeader: String?,
++    contentLength: Long?,
++): Long? {
++    parseContentRangeTotal(contentRangeHeader)?.let { return it }
++    val normalizedLength = contentLength?.takeIf { it > 0L } ?: return null
++    return if (isPartialResume && startingBytes > 0L) {
++        startingBytes + normalizedLength
++    } else {
++        normalizedLength
++    }
++}
++
++private fun parseContentRangeTotal(headerValue: String?): Long? {
++    val value = headerValue?.trim().orEmpty()
++    if (value.isBlank()) return null
++    val slashIndex = value.lastIndexOf('/')
++    if (slashIndex == -1 || slashIndex == value.lastIndex) return null
++    val totalPart = value.substring(slashIndex + 1).trim()
++    if (totalPart == "*") return null
++    return totalPart.toLongOrNull()?.takeIf { it > 0L }
++}
+diff --git a/composeApp/src/iosMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.ios.kt b/composeApp/src/iosMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.ios.kt
+index 1072e29..1c73db0 100644
+--- a/composeApp/src/iosMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.ios.kt
++++ b/composeApp/src/iosMain/kotlin/com/nuvio/app/features/downloads/DownloadsPlatformDownloader.ios.kt
+@@ -68,7 +68,7 @@ fun pauseDownloadsForAppBackground() {
+ internal actual object DownloadsPlatformDownloader {
+     actual fun start(
+         request: DownloadPlatformRequest,
+-        onProgress: (downloadedBytes: Long, totalBytes: Long?, speedBytesPerSec: Long?) -> Unit,
++        onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+         onSuccess: (localFileUri: String, totalBytes: Long?) -> Unit,
+         onFailure: (message: String) -> Unit,
+         onPaused: () -> Unit,
+@@ -123,6 +123,10 @@ internal actual object DownloadsPlatformDownloader {
+                     contentLength = result.contentLength,
+                 )
+ 
++                val actualSize = fileSizeOrNull(tempPath) ?: error("Missing partial download")
++                check(isCompleteDownload(actualSize, totalBytes)) {
++                    "Incomplete download"
++                }
+                 removePathIfExists(destinationPath)
+                 val moved = NSFileManager.defaultManager.moveItemAtPath(
+                     srcPath = tempPath,
+@@ -234,7 +238,7 @@ private class IosDownloadDelegate(
+     private val attemptedRangeRequest: Boolean,
+     private val resumeFromBytes: Long,
+     private val tempPath: String,
+-    private val onProgress: (downloadedBytes: Long, totalBytes: Long?, speedBytesPerSec: Long?) -> Unit,
++    private val onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
+ ) : NSObject(), NSURLSessionDataDelegateProtocol {
+     private val completion = CompletableDeferred<IosDownloadResult>()
+     private var result: IosDownloadResult? = null
+@@ -266,6 +270,11 @@ private class IosDownloadDelegate(
+         )
+         result = nextResult
+ 
++        if (statusCode !in 200..299) {
++            // Discard HTTP error bodies. The caller handles status 416 by restarting from zero.
++            completionHandler(1L)
++            return
++        }
+         val contentType = httpResponse?.valueForHTTPHeaderField("Content-Type")?.lowercase() ?: ""
+         if (contentType.contains("text/html") ||
+             contentType.contains("application/json") ||
+@@ -279,25 +288,29 @@ private class IosDownloadDelegate(
+             return
+         }
+ 
+-        if (statusCode in 200..299) {
+-            val isPartialResume = attemptedRangeRequest && statusCode == 206 && resumeFromBytes > 0L
+-            startingBytesForResponse = if (isPartialResume) resumeFromBytes else 0L
+-            bytesWrittenForResponse = 0L
+-            totalBytesForResponse = resolveTotalBytes(
+-                startingBytes = startingBytesForResponse,
+-                isPartialResume = isPartialResume,
+-                contentRangeHeader = nextResult.contentRange,
+-                contentLength = nextResult.contentLength,
+-            )
+-
+-            outputFile = fopen(tempPath, if (isPartialResume) "ab" else "wb") ?: run {
+-                fileError = IllegalStateException(runBlocking { getString(Res.string.downloads_error_open_partial_file_failed) })
+-                null
+-            }
++        val isPartialResume = attemptedRangeRequest && statusCode == 206 && resumeFromBytes > 0L
++        val requestedStart = if (attemptedRangeRequest) resumeFromBytes else 0L
++        if (statusCode == 206 && !matchesDownloadRange(nextResult.contentRange, requestedStart)) {
++            fileError = IllegalStateException("Unexpected Content-Range")
++            completionHandler(0L)
++            return
++        }
++        startingBytesForResponse = if (isPartialResume) resumeFromBytes else 0L
++        bytesWrittenForResponse = 0L
++        totalBytesForResponse = resolveTotalBytes(
++            startingBytes = startingBytesForResponse,
++            isPartialResume = isPartialResume,
++            contentRangeHeader = nextResult.contentRange,
++            contentLength = nextResult.contentLength,
++        )
+ 
+-            reportProgress(startingBytesForResponse, totalBytesForResponse)
++        outputFile = fopen(tempPath, if (isPartialResume) "ab" else "wb") ?: run {
++            fileError = IllegalStateException(runBlocking { getString(Res.string.downloads_error_open_partial_file_failed) })
++            null
+         }
+ 
++        reportProgress(startingBytesForResponse, totalBytesForResponse)
++
+         completionHandler(1L)
+     }
+ 
+@@ -306,7 +319,7 @@ private class IosDownloadDelegate(
+         dataTask: NSURLSessionDataTask,
+         didReceiveData: NSData,
+     ) {
+-        if (fileError != null) return
++        if (fileError != null || (result?.statusCode ?: 0) !in 200..299) return
+ 
+         val file = outputFile ?: run {
+             fileError = IllegalStateException(runBlocking { getString(Res.string.downloads_error_partial_file_not_open) })
+@@ -340,7 +353,7 @@ private class IosDownloadDelegate(
+     ) {
+         closeOutputFile()
+ 
+-        if (didCompleteWithError != null) {
++        if (didCompleteWithError != null && fileError == null) {
+             completion.completeExceptionally(
+                 IllegalStateException(didCompleteWithError.localizedDescription),
+             )
+@@ -388,13 +401,10 @@ private class IosDownloadDelegate(
+             return
+         }
+ 
+-        val speedBytesPerSec = if (timeDelta > 0.0 && byteDelta > 0L && lastProgressBytes >= 0L) {
+-            (byteDelta / timeDelta).toLong()
+-        } else null
+ 
+         lastProgressBytes = normalizedDownloadedBytes
+         lastProgressTimestampSeconds = now
+-        onProgress(normalizedDownloadedBytes, totalBytes, speedBytesPerSec)
++        onProgress(normalizedDownloadedBytes, totalBytes)
+     }
+ }
+ 
+@@ -479,7 +489,7 @@ private suspend fun performDownloadRequest(
+     val task = session.dataTaskWithRequest(nativeRequest)
+ 
+     handle.attach(task, session)
+-    onProgress(resumeFromBytes.coerceAtLeast(0L), null, null)
++    onProgress(resumeFromBytes.coerceAtLeast(0L), null)
+     task.resume()
+ 
+     return try {
+@@ -507,28 +517,3 @@ private fun String.toLocalPath(): String? {
+     }
+     return value.takeIf { it.isNotBlank() }
+ }
+-
+-private fun resolveTotalBytes(
+-    startingBytes: Long,
+-    isPartialResume: Boolean,
+-    contentRangeHeader: String?,
+-    contentLength: Long?,
+-): Long? {
+-    parseContentRangeTotal(contentRangeHeader)?.let { return it }
+-    val normalizedLength = contentLength?.takeIf { it > 0L } ?: return null
+-    return if (isPartialResume && startingBytes > 0L) {
+-        startingBytes + normalizedLength
+-    } else {
+-        normalizedLength
+-    }
+-}
+-
+-private fun parseContentRangeTotal(headerValue: String?): Long? {
+-    val value = headerValue?.trim().orEmpty()
+-    if (value.isBlank()) return null
+-    val slashIndex = value.lastIndexOf('/')
+-    if (slashIndex == -1 || slashIndex == value.lastIndex) return null
+-    val totalPart = value.substring(slashIndex + 1).trim()
+-    if (totalPart == "*") return null
+-    return totalPart.toLongOrNull()?.takeIf { it > 0L }
+-}
+diff --git a/composeApp/src/iosTest/kotlin/com/nuvio/app/features/downloads/DownloadResponseTest.kt b/composeApp/src/iosTest/kotlin/com/nuvio/app/features/downloads/DownloadResponseTest.kt
+new file mode 100644
+index 0000000..9bba60d
+--- /dev/null
++++ b/composeApp/src/iosTest/kotlin/com/nuvio/app/features/downloads/DownloadResponseTest.kt
+@@ -0,0 +1,25 @@
++package com.nuvio.app.features.downloads
++
++import kotlin.test.Test
++
++class DownloadResponseTest {
++    @Test
++    fun validatesOffsetsLengthsAndFinalSizes() {
++        check(matchesDownloadRange("bytes 3-7/8", 3))
++        check(matchesDownloadRange("BYTES 0-7/8", 0))
++        check(!matchesDownloadRange("bytes 4-7/8", 3))
++        check(!matchesDownloadRange("bytes 3-4/8", 3))
++        check(!matchesDownloadRange("bytes 3-7/*", 3))
++        check(!matchesDownloadRange(null, 3))
++        check(!matchesDownloadRange("bytes 9-7/8", 9))
++        check(!matchesDownloadRange("bytes 0-9999999999999999999999/8", 0))
++        check(isCompleteDownload(8, 8))
++        check(isCompleteDownload(8, null))
++        check(!isCompleteDownload(7, 8))
++        check(!isCompleteDownload(9, 8))
++        check(!isCompleteDownload(0, null))
++        check(resolveTotalBytes(3, true, "bytes 3-7/8", 5) == 8L)
++        check(resolveTotalBytes(0, false, null, 8) == 8L)
++        check(resolveTotalBytes(0, false, null, null) == null)
++    }
++}
+diff --git a/composeApp/src/ipadIntegrationTest/kotlin/com/nuvio/app/features/downloads/IpadSeasonDownloadTest.kt b/composeApp/src/ipadIntegrationTest/kotlin/com/nuvio/app/features/downloads/IpadSeasonDownloadTest.kt
+new file mode 100644
+index 0000000..b94a9d1
+--- /dev/null
++++ b/composeApp/src/ipadIntegrationTest/kotlin/com/nuvio/app/features/downloads/IpadSeasonDownloadTest.kt
+@@ -0,0 +1,72 @@
++package com.nuvio.app.features.downloads
++
++import com.nuvio.app.features.addons.AddAddonResult
++import com.nuvio.app.features.addons.AddonRepository
++import com.nuvio.app.features.details.MetaDetails
++import com.nuvio.app.features.details.MetaVideo
++import com.nuvio.app.features.player.PlayerSettingsRepository
++import com.nuvio.app.features.simkl.SimklPkceCrypto
++import com.nuvio.app.features.streams.StreamAutoPlayMode
++import com.nuvio.app.features.streams.StreamAutoPlaySource
++import kotlinx.cinterop.ByteVar
++import kotlinx.cinterop.ExperimentalForeignApi
++import kotlinx.cinterop.readBytes
++import kotlinx.cinterop.reinterpret
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.test.runTest
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeout
++import platform.Foundation.NSFileManager
++import platform.Foundation.NSURL
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertIs
++import kotlin.test.assertNotNull
++
++class IpadSeasonDownloadTest {
++    @OptIn(ExperimentalForeignApi::class)
++    @Test
++    fun seasonFilesMatchTheAddonAndDuplicateSelectionIsIgnored() = runTest {
++        withContext(Dispatchers.Default) {
++            val manifest = "http://127.0.0.1:18764/manifest.json"
++            val seriesId = "tt9000001"
++            val videos = (1..2).map { MetaVideo("$seriesId:1:$it", "Episode $it", season = 1, episode = it) }
++            val series = MetaDetails(seriesId, "series", "Test season", videos = videos)
++            PlayerSettingsRepository.ensureLoaded()
++            val previous = PlayerSettingsRepository.uiState.value
++            val expected = listOf("23805d3326f14e244af55386c37a9ca402ea2d6409aa5d307acefb3c5b8d5eb8", "7d3db7560b1507f5fcf52a02e0fdb65b4b0b27883a57bef454f419daa5eac708")
++            assertIs<AddAddonResult.Success>(AddonRepository.addAddon(manifest))
++            try {
++                PlayerSettingsRepository.setStreamAutoDownloadSource(StreamAutoPlaySource.INSTALLED_ADDONS_ONLY)
++                PlayerSettingsRepository.setStreamAutoDownloadSelectedAddons(setOf("Season fixture"))
++                PlayerSettingsRepository.setStreamAutoPlayMode(StreamAutoPlayMode.MANUAL)
++                SeriesBatchDownloadManager.enqueueEpisodes(series, videos.reversed() + videos.first())
++                val result = withTimeout(45_000L) {
++                    SeriesBatchDownloadManager.batchState.first { state ->
++                        state.items.any { it.metaId == seriesId } && !state.hasActiveOrQueued
++                    }
++                }
++                val batch = result.items.filter { it.metaId == seriesId }
++                assertEquals(listOf(1, 2), batch.map { it.episodeNumber })
++                assertEquals(listOf(BatchEpisodeStatus.Completed, BatchEpisodeStatus.Completed), batch.map { it.status },
++                    batch.map { it.errorMessage }.toString())
++                for ((index, video) in videos.withIndex()) {
++                    val item = assertNotNull(DownloadsRepository.findPlayableDownloadByVideoId(video.id))
++                    val path = assertNotNull(NSURL(string = assertNotNull(item.localFileUri)).path)
++                    val data = assertNotNull(NSFileManager.defaultManager.contentsAtPath(path))
++                    assertEquals(data.length.toLong(), item.downloadedBytes)
++                    val bytes = assertNotNull(data.bytes).reinterpret<ByteVar>().readBytes(data.length.toInt())
++                    assertEquals(expected[index], SimklPkceCrypto.sha256(bytes).toHexString())
++                }
++            } finally {
++                DownloadsRepository.uiState.value.items.filter { it.parentMetaId == seriesId }
++                    .forEach { DownloadsRepository.cancelDownload(it.id) }
++                AddonRepository.removeAddon(manifest)
++                PlayerSettingsRepository.setStreamAutoPlayMode(previous.streamAutoPlayMode)
++                PlayerSettingsRepository.setStreamAutoDownloadSelectedAddons(previous.streamAutoDownloadSelectedAddons)
++                PlayerSettingsRepository.setStreamAutoDownloadSource(previous.streamAutoDownloadSource)
++            }
++        }
++    }
++}
+diff --git a/gradle/wrapper/gradle-wrapper.properties b/gradle/wrapper/gradle-wrapper.properties
+index c61a118..fcb845c 100644
+--- a/gradle/wrapper/gradle-wrapper.properties
++++ b/gradle/wrapper/gradle-wrapper.properties
+@@ -5,3 +5,4 @@ networkTimeout=10000
+ validateDistributionUrl=true
+ zipStoreBase=GRADLE_USER_HOME
+ zipStorePath=wrapper/dists
++distributionSha256Sum=2ab2958f2a1e51120c326cad6f385153bb11ee93b3c216c5fccebfdfbb7ec6cb
+diff --git a/iosApp/Configuration/Config.xcconfig b/iosApp/Configuration/Config.xcconfig
+index 0333631..450a7ad 100644
+--- a/iosApp/Configuration/Config.xcconfig
++++ b/iosApp/Configuration/Config.xcconfig
+@@ -3,4 +3,4 @@
+ TEAM_ID=
+ 
+ PRODUCT_NAME=Nuvio
+-PRODUCT_BUNDLE_IDENTIFIER=com.nuvio.app.Nuvio$(TEAM_ID)
+\ No newline at end of file
++PRODUCT_BUNDLE_IDENTIFIER=dev.maiki.nuvioplus
+diff --git a/iosApp/iosApp.xcodeproj/project.pbxproj b/iosApp/iosApp.xcodeproj/project.pbxproj
+index 45f45bb..6ba3f4a 100644
+--- a/iosApp/iosApp.xcodeproj/project.pbxproj
++++ b/iosApp/iosApp.xcodeproj/project.pbxproj
+@@ -458,7 +458,7 @@
+ 					"@executable_path/Frameworks",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = com.nuvio.app.DownloadsWidgetExtension;
++				PRODUCT_BUNDLE_IDENTIFIER = dev.maiki.nuvioplus.DownloadsWidgetExtension;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SKIP_INSTALL = YES;
+ 				SWIFT_EMIT_LOC_STRINGS = YES;
+@@ -482,7 +482,7 @@
+ 					"@executable_path/Frameworks",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = com.nuvio.media.DownloadsWidgetExtension;
++				PRODUCT_BUNDLE_IDENTIFIER = dev.maiki.nuvioplus.DownloadsWidgetExtension;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SKIP_INSTALL = YES;
+ 				SWIFT_EMIT_LOC_STRINGS = YES;
+@@ -539,6 +539,7 @@
+ 				ENABLE_PREVIEWS = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = iosApp/Info.plist;
++				INFOPLIST_KEY_CFBundleDisplayName = "Nuvio Plus";
+ 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
+ 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+ 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = NO;
+@@ -553,7 +554,7 @@
+ 					"-framework",
+ 					SystemConfiguration,
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = com.nuvio.media;
++				PRODUCT_BUNDLE_IDENTIFIER = dev.maiki.nuvioplus;
+ 				SWIFT_EMIT_LOC_STRINGS = YES;
+ 				SWIFT_VERSION = 5.0;
+ 				TARGETED_DEVICE_FAMILY = "1,2";
+@@ -581,6 +582,7 @@
+ 				ENABLE_PREVIEWS = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = iosApp/Info.plist;
++				INFOPLIST_KEY_CFBundleDisplayName = "Nuvio Plus";
+ 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
+ 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+ 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = NO;
+@@ -595,7 +597,7 @@
+ 					"-framework",
+ 					SystemConfiguration,
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = com.nuvio.app;
++				PRODUCT_BUNDLE_IDENTIFIER = dev.maiki.nuvioplus;
+ 				SWIFT_EMIT_LOC_STRINGS = YES;
+ 				SWIFT_VERSION = 5.0;
+ 				TARGETED_DEVICE_FAMILY = "1,2";
+diff --git a/scripts/test-ipad-season.sh b/scripts/test-ipad-season.sh
+new file mode 100755
+index 0000000..cb2ef50
+--- /dev/null
++++ b/scripts/test-ipad-season.sh
+@@ -0,0 +1,46 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")/.."
++# Use an installed iPad, preferring Air models. Log the actual model and runtime.
++device="$(xcrun simctl list devices available -j | python3 -c '
++import json, sys
++devices = [(runtime, device) for runtime, rows in json.load(sys.stdin)["devices"].items()
++           if ".iOS-" in runtime for device in rows if device["name"].startswith("iPad")]
++if not devices:
++    sys.exit("No available iPad simulator")
++runtime, device = max(devices, key=lambda pair: ("Air" in pair[1]["name"], pair[0], pair[1]["name"]))
++print(device["name"], runtime, file=sys.stderr)
++print(device["udid"])')"
++xcrun simctl bootstatus "$device" -b
++mkdir -p build
++build_env=(env
++    "ORG_GRADLE_PROJECT_org.gradle.jvmargs=${NUVIO_GRADLE_JVMARGS:--Xmx4608M}"
++    "ORG_GRADLE_PROJECT_kotlin.native.jvmArgs=${NUVIO_KOTLIN_NATIVE_JVMARGS:--Xmx4608M}"
++)
++"${build_env[@]}" xcodebuild -project iosApp/iosApp.xcodeproj -scheme SubtitleTests -configuration Debug \
++    -destination "platform=iOS Simulator,id=$device" -derivedDataPath build/ipad-derived \
++    -resultBundlePath build/ipad-test-results.xcresult CODE_SIGNING_ALLOWED=NO test
++app=build/ipad-derived/Build/Products/Debug-iphonesimulator/Nuvio.app
++xcrun simctl install "$device" "$app"
++xcrun simctl launch "$device" dev.maiki.nuvioplus
++xcrun simctl terminate "$device" dev.maiki.nuvioplus
++fixture_root="$(mktemp -d)"
++cp -R testFixtures/ipad-season/. "$fixture_root"
++mkdir -p "$fixture_root/stream/series"
++for episode in 1 2; do
++    cp "$fixture_root/streams/$episode.json" "$fixture_root/stream/series/tt9000001:1:$episode.json"
++done
++python3 -m http.server 18764 --bind 127.0.0.1 --directory "$fixture_root" >build/ipad-fixture.log 2>&1 &
++server=$!
++trap 'kill "$server" 2>/dev/null || true; rm -rf "$fixture_root"' EXIT
++curl --noproxy '*' -fsS --retry 5 --retry-connrefused http://127.0.0.1:18764/manifest.json >/dev/null
++"${build_env[@]}" ./gradlew :composeApp:iosSimulatorArm64Test "-Pnuvio.ipadTestDevice=$device" \
++    --tests '*IpadSeasonDownloadTest*' --tests '*DownloadResponseTest*' --tests '*TmdbMetadataServiceTest*' \
++    --tests '*DirectDebridStreamPreparerTest*' --tests '*MediaBrowserRequestTest*' --console=plain
++python3 - <<'PY'
++from pathlib import Path
++from xml.etree import ElementTree
++cases = [case for xml in Path("composeApp/build/test-results/iosSimulatorArm64Test").glob("*.xml")
++         for case in ElementTree.parse(xml).iter("testcase") if "IpadSeasonDownloadTest" in case.get("classname", "")]
++assert cases and all(all(case.find(tag) is None for tag in ("failure", "error", "skipped")) for case in cases), "Missing or unsuccessful season test"
++PY
+diff --git a/testFixtures/ipad-season/manifest.json b/testFixtures/ipad-season/manifest.json
+new file mode 100644
+index 0000000..7c85204
+--- /dev/null
++++ b/testFixtures/ipad-season/manifest.json
+@@ -0,0 +1 @@
++{"id":"dev.maiki.season.fixture","version":"1.0.0","name":"Season fixture","description":"Loopback test source","resources":["stream"],"types":["series"],"catalogs":[]}
+diff --git a/testFixtures/ipad-season/media/1.mp4 b/testFixtures/ipad-season/media/1.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..377b2473d7cf233da86bdba2008047b0d31ccf33
+GIT binary patch
+literal 1789
+zcmZuxU1%It6rN4m8bZ+&BBT)HszH57HZ!}MZL&JBYZ6?cf-hDJ!f<Ei?#{ULmpeC`
+z-J;+_MPGd>STKT$7*WJ0Us773KKX7NEdEf?h@g)av01+}yW6axhq-gUbIy0pJ$KIC
+z)ijMYR5$U{IMlQ;jWkw)w;dx)N`|J5zZ=GJThp{4Y<n*Bh>Y(ezOUspdJg4(2HZ#N
+z>LK%fXbgSqD#=?2zN%W;p5r6LK{eX@h#cAHzWY{@Lrc@<gsW2MSrMcv^JJY;-Kjy(
+zW2MmbIbtkykDk2>cU61odX~B1xq-|OUTxnMLrnS{?6}S&HxR_h{S^9917NxxW<^Ka
+zo^$)LSyu|;kWl>OrVLmg=RQc49ROcVRXQ99alWLXL6eNu?0c%{whl;(B=_)H@XJQt
+zSjii@!2;jz6w0N3FniDRdeBQ?t>#>9viFNN(}ezfZ|#X|YZ$zCj9%4e>X%;0X(zlt
+zZh!aKwYzujQ0`R1(*&B@pfznPIrzq>e}+vmldA0d6DH0?_JE6H(OgJ|`E}=z`#|51
+z8D;UO26||dNqH!jX+|1%Dzj%%+aU*JSepWbONd>dz(C+1y9N9p*2$4IJ>o;JP7Ip_
+zHO9Yz=9{kK(C0&uX^K5MdOvWdBu^3=;XRr6`<HNTN5xcd*5z3;HKt)u4GiiG=2V0^
+z(U1ZcY<w*Q2~B=+;&`vOb8G$gE5Gj5zrHkolkGkJ=U+5Tw!oZN3T6PxqM<Ldq9Kfx
+z#tH)UJP3;~ytw|{LW$MRt%B(a2Z7Z%=?0>qSV7l|3kAJUgws<hsVpvTZEfZ0ddC5e
+z^090#(k^*Vg#kEmqWm~YE6m|GcT9uf3Y$gd3Ok6MmT6S<iq3e%gKjEJy;H2{9m6QH
+zP?(<RuyoS~I>VB*i&VTV>6%7fM-pBv^gF_}sG@-kOY*2GOry*kPsSm)kZLd`MG*KY
+z&~j(lbrgWJ5t=$$;O>Pu5@x}eHw@O`sj`x^<tN1G7uZOwxY0<3G8YO=c@i0^SztjN
+zx3~wx8u|>D2EKz{h7O%YGTX!PL$0U~KT<*l93=SdU{mt0<-}pa6>JBe2>)(=gc2Z1
+zPMn71p-AzuY%A#k`!4pjE$;G!PGMWN&r{mOmm)jYmhhXNvJs0D5n0VRLA38oklGSm
+z)HVxC`T$z^&oP%->WD}<o60Qd)TQL~MWskRWJ|}ocUp=|$8=<ah4|?TIu#7FP|WLW
+zgU({=`7&Tabu-O7W_bmUREfkaF+ahKa33&2)Z!Z$KMhlR6BqbN@y<o<RPW%o+y736
+zuV3G&v}gYL`}-U6!~GkN-2ABg@$MTxTr|HreHYZp+U2>R_Rzs+FaJn4zqb8s=k4CH
+zZwcqNxmvw?e7BFC*MP48Pt`6rpZ~Pxy?1tEt9P*T{t|qXwe7doPt8Bw%NWS~BxC;v
+D<mr~j
+
+literal 0
+HcmV?d00001
+
+diff --git a/testFixtures/ipad-season/media/2.mp4 b/testFixtures/ipad-season/media/2.mp4
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1ddf5a897ad48aab0dd557b04edc8e58d650493
+GIT binary patch
+literal 1789
+zcmZuxU1%It6rN4m8bYxNM2HaZszC#0H#57NG>H!EnnYJ<p)XbiVYoAMcW2!B%blCe
+zZeR34(N|vz7L0Gwh~kq9(vk`lAEfUM1ho{jMbOtiXx8t{?lx=aVeXvoob#P?&z*C3
+zHBDo6)k*v`4mE8=BaKz$EyoCxvY~0CABS<=(ljjyTb>I&B%}8bzo+FidXD6O2HeN&
+z$`SKXXas#+Q<66kd|NfMJx7O#{c5!LF*&x+BloQ!hnA+z3Rk7jGa^V;=E*vxx)c4L
+zN6Mk=bHrHa9zS~p?uz#M%`7wTxq-|OUM=4h15ElN?6}4wHxR_h{TljF9bl>zW<`hF
+zo^^Y%8CMG8kWl>emJC=A=RQl79RTm8Djf`jIA7Dyph<>n_B<7ITLYv;l6&GD_)A8?
+zSSc8~!2;iI7njPtVD_HwcA*!+TFbfGc=wJr-GKgbfBm@|>lnOtf?k!EYM0;4X{WqD
+z@BaMEjej3JpxlXsrwKH*L2JrZvj2^r{0%nAbgHuNPnbAk*#j<)MROq;<ky@d?qfYa
+zW|YO}`g&lKNqH!jX+|1%Dzj%$+aU*JP@4jT%ZOc~Kwsb=IRJhf>-5l?8uFo6Cx%Ue
+z8lyiz^DS3#=(j?VX^K5Pd_QofBu^3=;X|4CdzWx_SH)Ct#^qTuHKt)ubqwk(=2U_?
+zR+j=7Y;-*Y2~B==>SVXOd$4i;`tSR-?=H{ZX8X_n^*0TZ<(U&p!3;oIGW2CuGK8^G
+zUqPT&0Ab<$g^gG9Wmdho2Bs?<1lHoD6NtKEMO`oDi+ZsHr>9i1y0Ealy<MQ|9S1xr
+z#ImtKyA(VX2H?br^5ZC7We&HwV;T%s*eo$u*g@<xO=DGG)fta?&`E`<w@a&f+b~Kj
+z6s9NIEZwq!&ax!!AQf**x~5Ukk%Siu{kCu|s%Rj?l00e%(^z7TC*zP?NHv&}A_)8x
+zXt}-YItswq3{4#^aQ9Li3A1R-8wRWMR9Q*d^b=zA3T!4;T(74>nfW49o<v4!7FiI-
+zP42<420nwOf$yM~fkS7J%=U2nkSprLkCc!B2MK;V*pj?sIdPb91>3<V!oQmzp#+GM
+z6Q?eDC{lbZ+e$jXzKgwWi@Q9bQ`na6^OQF6rO3{;E&PV3Y{cS3L{=kC5bZe=q&7td
+zwawz9-iH?cbIfIyIwBIzmNLsabtyT0Q7KXn+0wBdo|fX$F&$ZFA%41oP6fj(mI^xC
+zq_dcMVF@syx|!x}b7=*RREfkaGe5zMa33&2)Z&{MKMhlR4;T1(@zML*WcTooyZ?+g
+zUzohPcmBfMt^3~`T>XCWr*G$O?Jhjkx^pIY<y}z6t5;@&>Y2kY-uQ)Xes$;N_J`dQ
+zKN8OEaJ9B~@>&l&?*Ly1o~T}FymqzfeR6JWyL-6%=^}jN)twJECg)%5W(;J0p0WP}
+D%Q2KL
+
+literal 0
+HcmV?d00001
+
+diff --git a/testFixtures/ipad-season/streams/1.json b/testFixtures/ipad-season/streams/1.json
+new file mode 100644
+index 0000000..e4cb1ae
+--- /dev/null
++++ b/testFixtures/ipad-season/streams/1.json
+@@ -0,0 +1 @@
++{"streams":[{"name":"Season fixture","title":"Episode 1","url":"http://127.0.0.1:18764/media/1.mp4"}]}
+diff --git a/testFixtures/ipad-season/streams/2.json b/testFixtures/ipad-season/streams/2.json
+new file mode 100644
+index 0000000..5395c6f
+--- /dev/null
++++ b/testFixtures/ipad-season/streams/2.json
+@@ -0,0 +1 @@
++{"streams":[{"name":"Season fixture","title":"Episode 2","url":"http://127.0.0.1:18764/media/2.mp4"}]}
